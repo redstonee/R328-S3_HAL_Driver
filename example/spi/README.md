@@ -30,7 +30,7 @@ cp example/spi/interrupt/main.c Core/Src/main.c
 | `x` | `HAL_SPI_TransmitReceive_IT/DMA`，校验整个 131 字节图样，预期 `mismatched bytes=0` / `Loopback PASS` |
 | `a` | 中止当前传输，清理后通过错误回调报告 `HAL_SPI_ERROR_ABORT` |
 
-主循环持续调用 `HAL_SPI_Process()` 并读取串口；完成和错误回调只记录标志，前台打印结果、耗时、`callback complete`、错误码和接收数据前 16 字节。`start=0` 表示已启动，`result=0` 和 `callback complete=1` 表示异步传输完成；接收成功与环回数据匹配分别报告。BUSY 时拒绝新传输，错误导致 RESET 时在下一条传输命令重新初始化。`a` 在空闲时返回 BUSY；131 字节传输很短，手动发送中止命令前通常已完成。
+正常收发由 SPI / DMA 中断完成，主循环无需调用 `HAL_SPI_Process()`；完成和错误回调在中断中只记录标志，前台打印结果、耗时、`callback complete`、错误码和接收数据前 16 字节。`start=0` 表示已启动，`result=0` 和 `callback complete=1` 表示异步传输完成；接收成功与环回数据匹配分别报告。BUSY 时拒绝新传输，错误导致 RESET 时在下一条传输命令重新初始化。`a` 在空闲时返回 BUSY；131 字节传输很短，手动发送中止命令前通常已完成。
 
 中断版本直接使用 `_IT` API；DMA 版本显式初始化并连接通道 0（TX）、1（RX），SPI1 请求号 23。两者均使用独立、静态的 TX / RX 缓冲区，在最终回调前保持有效，中止尚未完成时也不复用。保持工程默认 MMU / D-cache 关闭；HAL 自动注册 SPI / DMA 的 GIC 分发，无需修改 `r328_it.c`。
 
@@ -39,3 +39,5 @@ cp example/spi/interrupt/main.c Core/Src/main.c
 这两个例程已进行交叉构建与镜像布局检查，尚未单独实板验证；显示 / 触摸的三种模式验证记录见其设备例程。
 
 显示/触摸例程包含设备命令、GPIO 片选、D/C 切换、RGB565 刷色、触摸解码与滤波。整个设备事务由前台串行执行，具体接线与校准见其 [独立说明](ili9341_xpt2046/README.md)。
+
+正常完成同时确认 SPI 总线事务和所需 DMA 通道结束，回调后可释放片选或再次发送，支持在完成回调中启动下一笔异步传输。`HAL_SPI_Process()` 仅用于可选的软件超时和 DMA 停止失败后的重试，通用 interrupt / dma 例程不调用它，也不执行软件期限。普通错误在中断内直接清理、更新状态并回调；若极端硬件故障使 DMA 无法停止，句柄保留 BUSY 与缓冲区所有权，使用 `a` 显式中止重试，停止成功后才允许复用。原有 `HAL_SPI_SetAsyncTimeout()` 配置在应用主动调用 Process 时才生效。

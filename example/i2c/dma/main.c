@@ -233,9 +233,6 @@ int main(void)
                  "No automatic transfer; t/w send the configured payload.\r\n");
     for (;;)
     {
-        /* Keep servicing deadlines/STOP completion while doing foreground work.
-         * The HAL installs GIC handlers; callbacks run in Process/Abort. */
-        HAL_I2C_Process(&hi2c1);
         report_completion();
         uint8_t command;
         if (HAL_UART_GetRxFifoLevel(&huart0) == 0U ||

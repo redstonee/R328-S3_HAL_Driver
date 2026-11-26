@@ -12,6 +12,7 @@ void HAL_I2C_SetPollingTimeout(uint32_t timeout)
 #define TWI_ACK (1U << 2)
 #define TWI_INT_EN (1U << 7)
 static void release_irq(I2C_HandleTypeDef *handle);
+static void async_service(I2C_HandleTypeDef *h, int check_timeout);
 static int valid_instance(const I2C_TypeDef *instance)
 {
     return instance == I2C0 || instance == I2C1;
@@ -338,8 +339,28 @@ static void it_stop(I2C_HandleTypeDef *h)
 {
     h->Phase = PHASE_STOP;
     h->BusDone = 1U;
-    BUS_WRITE(h->Instance->CNTR,
-              TWI_BUS_EN | TWI_IF | ((h->ErrorCode & HAL_I2C_ERROR_ARLO) != 0U ? 0U : TWI_STOP));
+    if ((h->ErrorCode & HAL_I2C_ERROR_ARLO) != 0U)
+    {
+        /* The winning master owns the bus. Do not issue STOP or wait for idle. */
+        BUS_WRITE(h->Instance->CNTR, TWI_BUS_EN | TWI_IF);
+    }
+    else
+    {
+        BUS_WRITE(h->Instance->CNTR, TWI_BUS_EN | TWI_IF | TWI_STOP);
+        /* F8 (idle) does not raise INT_FLAG. Finish this short hardware phase
+         * in the last byte IRQ, bounded even if SCL/SDA or the counter stalls. */
+        uint32_t remaining = HAL_REGISTER_POLL_LIMIT;
+        while ((BUS_READ(h->Instance->CNTR) & TWI_STOP) != 0U ||
+               (BUS_READ(h->Instance->STAT) & 0xFFU) != 0xF8U)
+        {
+            if (--remaining == 0U)
+            {
+                h->ErrorCode |= HAL_I2C_ERROR_TIMEOUT;
+                break;
+            }
+        }
+    }
+    async_service(h, 0);
 }
 static void it_next(I2C_HandleTypeDef *h)
 {
@@ -378,10 +399,13 @@ static void dma_complete(DMA_HandleTypeDef *dma)
         if (dma->ErrorCode != HAL_DMA_ERROR_NONE)
         {
             h->ErrorCode |= HAL_I2C_ERROR_DMA;
-            return;
         }
-        h->DmaDone = 1U;
-        h->XferCount = 0U;
+        else
+        {
+            h->DmaDone = 1U;
+            h->XferCount = 0U;
+        }
+        async_service(h, 0);
     }
 }
 static DMA_HandleTypeDef *active_dma(I2C_HandleTypeDef *h)
@@ -584,6 +608,14 @@ void HAL_I2C_IRQHandler(I2C_HandleTypeDef *h)
             h->ErrorCode |= status_error((control >> 16) & 0xFFU);
         }
         h->BusDone = 1U;
+        /* Packet completion includes STOP. Settle the self-clearing START bit
+         * here, since no new packet IRQ is guaranteed after this one. */
+        if (h->ErrorCode == HAL_I2C_ERROR_NONE &&
+            bus_wait_clear(&twi->DRV_CTRL, DRV_START) != HAL_OK)
+        {
+            h->ErrorCode |= HAL_I2C_ERROR_TIMEOUT;
+        }
+        async_service(h, 0);
         return;
     }
     if (h->AsyncMode != ASYNC_IT || h->Phase == PHASE_STOP ||
@@ -620,7 +652,7 @@ void HAL_I2C_IRQHandler(I2C_HandleTypeDef *h)
     }
     it_next(h);
 }
-void HAL_I2C_Process(I2C_HandleTypeDef *h)
+static void async_service(I2C_HandleTypeDef *h, int check_timeout)
 {
     if (h == NULL || !valid_instance(h->Instance))
     {
@@ -632,7 +664,7 @@ void HAL_I2C_Process(I2C_HandleTypeDef *h)
         R328_IRQ_Restore(state);
         return;
     }
-    if (bus_expired(h->XferStart, h->XferTimeout))
+    if (check_timeout && bus_expired(h->XferStart, h->XferTimeout))
     {
         h->ErrorCode |= HAL_I2C_ERROR_TIMEOUT;
     }
@@ -661,6 +693,10 @@ void HAL_I2C_Process(I2C_HandleTypeDef *h)
     {
         notify(h);
     }
+}
+void HAL_I2C_Process(I2C_HandleTypeDef *h)
+{
+    async_service(h, 1);
 }
 HAL_StatusTypeDef HAL_I2C_SetAsyncTimeout(I2C_HandleTypeDef *h, uint32_t timeout)
 {

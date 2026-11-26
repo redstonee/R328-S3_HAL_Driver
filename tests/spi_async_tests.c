@@ -17,7 +17,8 @@ static DMA_HandleTypeDef rx_dma = {.Init = {1U, DMA_PERIPH_TO_MEMORY, DMA_REQUES
 static uint8_t tx_fifo[FIFO_DEPTH], rx_fifo[FIFO_DEPTH], wire[4096];
 static uint32_t tx_in, tx_out, rx_in, rx_out, wire_size, remaining, transmit_size;
 static uint32_t dma_pos[2], tick, callbacks[4], cs_asserts, cs_deasserts, bursts;
-static int stall_dma, stall_spi, stuck_fifo;
+static int stall_dma, stall_spi, stuck_fifo, in_irq, callback_rearm;
+static uint32_t irq_callbacks[4];
 
 uint32_t HAL_GetTick(void)
 {
@@ -28,6 +29,11 @@ static void callback(SPI_HandleTypeDef *h, uint32_t kind)
     assert(h == &spi && h->Lock == HAL_UNLOCKED && h->AsyncMode == 0U);
     assert(h->State == (kind == 3U ? HAL_SPI_STATE_RESET : HAL_SPI_STATE_READY));
     ++callbacks[kind];
+    irq_callbacks[kind] += in_irq != 0;
+    if (kind != 3U)
+    {
+        assert(in_irq); /* Normal completion never needs foreground Process. */
+    }
 }
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *h)
 {
@@ -40,6 +46,14 @@ void HAL_SPI_RxCpltCallback(SPI_HandleTypeDef *h)
 void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *h)
 {
     callback(h, 2U);
+    if (callback_rearm != 0)
+    {
+        int mode = callback_rearm;
+        callback_rearm = 0;
+        assert((mode == 1
+                    ? HAL_SPI_TransmitReceive_IT(h, h->TxBuffer, h->RxBuffer, 3U)
+                    : HAL_SPI_TransmitReceive_DMA(h, h->TxBuffer, h->RxBuffer, 3U)) == HAL_OK);
+    }
 }
 void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *h)
 {
@@ -206,19 +220,26 @@ static void init(void)
     spi.hdmarx = &rx_dma;
     wire_size = bursts = cs_asserts = cs_deasserts = 0U;
 }
+static void deliver_spi_irq(void)
+{
+    in_irq = 1;
+    HAL_SPI_IRQHandler(&spi);
+    in_irq = 0;
+}
 static void deliver_dma_irqs(void)
 {
+    in_irq = 1;
     HAL_DMA_IRQHandler(&rx_dma);
     HAL_DMA_IRQHandler(&tx_dma);
+    in_irq = 0;
 }
 static void pump(void)
 {
     for (uint32_t i = 0U; spi.State == HAL_SPI_STATE_BUSY && i < 10000U; ++i)
     {
         hardware_step();
-        HAL_SPI_IRQHandler(&spi);
+        deliver_spi_irq();
         deliver_dma_irqs();
-        HAL_SPI_Process(&spi);
     }
     assert(spi.State != HAL_SPI_STATE_BUSY);
 }
@@ -258,6 +279,7 @@ static void transfers(void)
                 assert(HAL_SPI_Transmit_IT(&spi, tx, 1U) == HAL_BUSY);
                 HAL_SPI_SetPollingTimeout(10U);
                 assert(HAL_SPI_Transmit(&spi, tx, 1U) == HAL_BUSY);
+                tick += 1000U; /* No Process: optional deadline is not enforced. */
                 pump();
                 assert(callbacks[kind] == before + 1U && spi.ErrorCode == HAL_SPI_ERROR_NONE);
                 assert(spi.XferCount == 0U && wire_size == size);
@@ -274,7 +296,7 @@ static void transfers(void)
                 }
                 assert(rx[-1] == 0x42U && rx[size] == 0x42U);
                 HAL_SPI_Process(&spi);
-                HAL_SPI_IRQHandler(&spi);
+                deliver_spi_irq();
                 deliver_dma_irqs();
                 assert(callbacks[kind] == before + 1U);
             }
@@ -295,7 +317,7 @@ static void ordering_and_errors(void)
         }
         if (order == 0U)
         {
-            HAL_SPI_IRQHandler(&spi);
+            deliver_spi_irq();
         }
         else
         {
@@ -309,7 +331,7 @@ static void ordering_and_errors(void)
         }
         else
         {
-            HAL_SPI_IRQHandler(&spi);
+            deliver_spi_irq();
         }
         HAL_SPI_Process(&spi);
         assert(callbacks[2] == before + 1U);
@@ -335,8 +357,7 @@ static void ordering_and_errors(void)
     init();
     assert(HAL_SPI_Receive_IT(&spi, rx, 1U) == HAL_OK);
     spi.Instance->ISR |= 1U << 8;
-    HAL_SPI_IRQHandler(&spi);
-    HAL_SPI_Process(&spi);
+    deliver_spi_irq();
     assert(spi.ErrorCode == HAL_SPI_ERROR_FIFO && callbacks[3] == before + 1U);
     init();
     tick = UINT32_MAX - 2U;
@@ -362,7 +383,6 @@ static void ordering_and_errors(void)
     DMA->CHANNEL[1].LEFT = 3U;
     DMA->IRQ_PEND[0] |= 4U << 4;
     deliver_dma_irqs();
-    HAL_SPI_Process(&spi);
     assert(spi.ErrorCode == HAL_SPI_ERROR_DMA && callbacks[3] == before + 4U);
     init();
     assert(HAL_SPI_Receive_DMA(&spi, rx, 6U) == HAL_OK);
@@ -370,14 +390,36 @@ static void ordering_and_errors(void)
     {
         hardware_step();
     }
-    HAL_SPI_IRQHandler(&spi);
+    deliver_spi_irq();
+    rx_fifo[rx_in++ % FIFO_DEPTH] = 0U; /* Residual data before final DMA IRQ. */
     deliver_dma_irqs();
-    rx_fifo[rx_in++ % FIFO_DEPTH] = 0U; /* Unexpected residual RX data. */
-    HAL_SPI_Process(&spi);
     assert(spi.ErrorCode == HAL_SPI_ERROR_DMA && callbacks[3] == before + 5U);
     init();
     assert(HAL_SPI_Transmit_IT(&spi, tx, 1U) == HAL_OK);
     assert(HAL_SPI_Abort(&spi) == HAL_OK && callbacks[3] == before + 6U);
+}
+static void rearm_transfers(void)
+{
+    uint8_t *tx = (void *)(uintptr_t)0x28001U, *rx = (void *)(uintptr_t)0x29003U;
+    for (uint32_t mode = 0U; mode < 2U; ++mode)
+    {
+        init();
+        uint32_t before = callbacks[2], irq_before = irq_callbacks[2];
+        callback_rearm = (int)mode + 1;
+        assert((mode == 0U ? HAL_SPI_TransmitReceive_IT(&spi, tx, rx, 3U)
+                           : HAL_SPI_TransmitReceive_DMA(&spi, tx, rx, 3U)) == HAL_OK);
+        pump();
+        assert(callback_rearm == 0 && callbacks[2] == before + 2U);
+        assert(irq_callbacks[2] == irq_before + 2U);
+        assert(cs_asserts == 2U && cs_deasserts == 2U);
+    }
+    init();
+    uint32_t before_errors = callbacks[3];
+    assert(HAL_SPI_Receive_IT(&spi, rx, 1U) == HAL_OK);
+    spi.Instance->ISR |= TC; /* A broken controller never clears XCH. */
+    deliver_spi_irq();
+    assert(callbacks[3] == before_errors + 1U && spi.ErrorCode == HAL_SPI_ERROR_TIMEOUT);
+    assert(spi.State == HAL_SPI_STATE_RESET);
 }
 int main(void)
 {
@@ -395,6 +437,7 @@ int main(void)
     assert(HAL_DMA_Init(&tx_dma) == HAL_OK && HAL_DMA_Init(&rx_dma) == HAL_OK);
     transfers();
     ordering_and_errors();
+    rearm_transfers();
     assert(HAL_SPI_DeInit(&spi) == HAL_OK);
     assert(HAL_DMA_DeInit(&rx_dma) == HAL_OK && HAL_DMA_DeInit(&tx_dma) == HAL_OK);
     /* The other SPI instance uses request 22 and its own GIC entry. */

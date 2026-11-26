@@ -193,6 +193,7 @@ HAL_StatusTypeDef HAL_SPI_SetAsyncTimeout(SPI_HandleTypeDef *h, uint32_t timeout
     h->XferTimeout = timeout;
     return HAL_OK;
 }
+static void complete_irq(SPI_HandleTypeDef *h);
 static HAL_StatusTypeDef async_pending(HAL_StatusTypeDef result, uint32_t kind)
 {
     if (result == HAL_OK)
@@ -201,6 +202,9 @@ static HAL_StatusTypeDef async_pending(HAL_StatusTypeDef result, uint32_t kind)
         pending_transfer = kind;
         hspi1.State = HAL_SPI_STATE_BUSY;
         hspi1.Lock = HAL_LOCKED;
+        /* Model an IRQ completing before the start function returns. Actual
+         * FIFO/IRQ ordering is exercised separately in spi_async_tests. */
+        complete_irq(&hspi1);
     }
     return result;
 }
@@ -228,7 +232,7 @@ HAL_StatusTypeDef HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *h, const uint8_
     ++dma_calls;
     return async_pending(HAL_SPI_TransmitReceive(h, tx, rx, size), 2U);
 }
-void HAL_SPI_Process(SPI_HandleTypeDef *h)
+static void complete_irq(SPI_HandleTypeDef *h)
 {
     assert(h == &hspi1 && h->State == HAL_SPI_STATE_BUSY && selected() != DISPLAY_SPI_NONE);
     uint32_t kind = pending_transfer;
@@ -250,6 +254,11 @@ void HAL_SPI_Process(SPI_HandleTypeDef *h)
         assert(kind == 2U);
         HAL_SPI_TxRxCpltCallback(h);
     }
+}
+void HAL_SPI_Process(SPI_HandleTypeDef *h)
+{
+    (void)h;
+    assert(!"normal display transfers must not require Process");
 }
 int main(void)
 {

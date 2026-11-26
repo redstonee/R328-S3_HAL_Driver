@@ -37,10 +37,12 @@ cp example/i2c/i2c_async_config.h Core/Inc/
 
 主机收发的两次调用是独立的 START / STOP 事务；需要寄存器寻址时使用 `m` / `w`。EEPROM 的页大小和写入等待时间、传感器的命令格式由用户按器件协议处理，例程不自动连续读回或比较任意设备数据。
 
-主循环持续调用 `HAL_I2C_Process()`，同时轮询串口。四种完成回调和错误回调只置标志，前台打印结果、耗时、`callback complete` 和 `I2C ErrorCode`，成功接收后转储数据。`start=0` 只表示已启动，`result=0` 和 `callback complete=1` 才表示异步传输成功。BUSY 时拒绝新命令；发生 RESET 后，下一次传输命令重新初始化并恢复超时设置。`a` 在空闲时返回 BUSY；短传输可能在输入中止命令前已完成。
+正常收发由 TWI / DMA 中断完成，主循环无需调用 `HAL_I2C_Process()`。四种完成回调和错误回调在中断中只置标志，前台打印结果、耗时、`callback complete` 和 `I2C ErrorCode`，成功接收后转储数据。`start=0` 只表示已启动，`result=0` 和 `callback complete=1` 才表示异步传输成功。BUSY 时拒绝新命令；发生 RESET 后，下一次传输命令重新初始化。`a` 在空闲时返回 BUSY；短传输可能在输入中止命令前已完成。
 
-DMA 版本使用通道 0（TX）、1（RX），TWI1 请求号 46，并显式连接 `hi2c1.hdmatx/hdmarx`。缓冲区为静态可写 SRAM / DDR 对象，直到最终回调前不复用；中止尚未完成时持续调用 Process，保持 BUSY。保持工程默认 MMU / D-cache 关闭。中断和 DMA 的 GIC 分发由 HAL 自动注册，无需改动 `r328_it.c`。
+DMA 版本使用通道 0（TX）、1（RX），TWI1 请求号 46，并显式连接 `hi2c1.hdmatx/hdmarx`。缓冲区为静态可写 SRAM / DDR 对象，直到最终回调前不复用；中止尚未完成时保持 BUSY，可用 `a` 再次显式中止，不自动循环重试。保持工程默认 MMU / D-cache 关闭。中断和 DMA 的 GIC 分发由 HAL 自动注册，无需改动 `r328_it.c`。
 
 这两个例程已进行交叉构建与镜像布局检查，尚未单独实板验证；HAL 的 BMP280 实板验证记录见其设备例程。
 
 构建和下载见 [例程索引](../README.md)，API 与错误恢复详见 [接口文档](../../docs/peripherals.md)。
+
+IT 在最后一个字节中断内有界等待 STOP 完成，再触发回调；DMA 同时确认 packet engine 总线结束和 DMA 队列完成。完成回调已经解锁，可启动下一笔异步事务。`HAL_I2C_Process()` 保留为可选的软件超时检查和 DMA 停止失败后的重试；通用 interrupt / dma 例程不调用它，也不执行软件期限。普通 NACK、总线和 DMA 传输错误在中断内直接清理、更新状态并回调；若 DMA 无法停止，保留 BUSY 与缓冲区所有权，使用 `a` 显式中止重试。`EXAMPLE_I2C_TIMEOUT_MS` / `HAL_I2C_SetAsyncTimeout()` 配置在应用主动调用 Process 时才生效。

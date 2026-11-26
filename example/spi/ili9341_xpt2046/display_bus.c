@@ -165,7 +165,11 @@ static HAL_StatusTypeDef wait_complete(HAL_StatusTypeDef result)
     }
     while (completed == 0U && failed == 0U)
     {
-        HAL_SPI_Process(&hspi1);
+        /* Normal completion is delivered by IRQs, without foreground service. */
+        if (hspi1.State == HAL_SPI_STATE_BUSY && hspi1.ErrorCode != HAL_SPI_ERROR_NONE)
+        {
+            HAL_SPI_Process(&hspi1); /* Retry a DMA stop failure; retain buffers. */
+        }
     }
     return failed == 0U                                      ? HAL_OK
            : (hspi1.ErrorCode & HAL_SPI_ERROR_TIMEOUT) != 0U ? HAL_TIMEOUT

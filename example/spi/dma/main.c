@@ -241,7 +241,7 @@ static void start_transfer(uint8_t command)
         {
             operation = 0U;
         }
-        /* If DMA cleanup retains BUSY, Process keeps ownership of these buffers. */
+        /* If DMA cannot stop, keep these buffers until cleanup succeeds. */
     }
 }
 int main(void)
@@ -258,7 +258,6 @@ int main(void)
                                "t=TX only, r=RX dummy 0xFF, x=full-duplex loopback, a=abort.\r\n");
     for (;;)
     {
-        HAL_SPI_Process(&hspi1);
         report_completion();
         uint8_t command;
         if (HAL_UART_GetRxFifoLevel(&huart0) == 0U ||

@@ -62,8 +62,12 @@ HAL_StatusTypeDef HAL_I2C_Mem_Read(I2C_HandleTypeDef *handle, uint16_t address,
 HAL_StatusTypeDef HAL_I2C_IsDeviceReady(I2C_HandleTypeDef *handle, uint16_t address,
                                         uint32_t trials);
 void HAL_I2C_MspInit(I2C_HandleTypeDef *handle);
-/* Nonblocking APIs: call Process regularly for STOP completion and deadlines.
- * I2C callbacks run in Process/Abort context. Call transfer APIs in foreground. */
+/* Nonblocking transfers complete in TWI/DMA IRQs, without Process. Callbacks
+ * run after unlocking, normally in IRQ context; keep them short/nonblocking.
+ * Async startup is allowed in foreground or this handle's completion callback.
+ * Abort/optional Process may invoke callbacks in their caller's context.
+ * IT checks STOP with a bounded wait in the final byte IRQ (idle has no IRQ).
+ * DMA completion includes both packet-engine bus completion and DMA completion. */
 HAL_StatusTypeDef HAL_I2C_Master_Transmit_IT(I2C_HandleTypeDef *h, uint16_t address,
                                              const uint8_t *data, uint32_t size);
 HAL_StatusTypeDef HAL_I2C_Master_Receive_IT(I2C_HandleTypeDef *h, uint16_t address, uint8_t *data,
@@ -80,9 +84,12 @@ HAL_StatusTypeDef HAL_I2C_Mem_Write_DMA(I2C_HandleTypeDef *h, uint16_t address, 
                                         uint32_t mem_size, const uint8_t *data, uint32_t size);
 HAL_StatusTypeDef HAL_I2C_Mem_Read_DMA(I2C_HandleTypeDef *h, uint16_t address, uint16_t mem,
                                        uint32_t mem_size, uint8_t *data, uint32_t size);
-/* Set while READY; Init sets 100 ms. HAL_MAX_DELAY disables the deadline. */
+/* Optional Process-based deadline. Init sets 100 ms; set while READY.
+ * Without Process no software timeout is enforced. HAL_MAX_DELAY disables it. */
 HAL_StatusTypeDef HAL_I2C_SetAsyncTimeout(I2C_HandleTypeDef *h, uint32_t timeout);
 HAL_StatusTypeDef HAL_I2C_Abort(I2C_HandleTypeDef *h);
+/* Optional foreground timeout check / retry after DMA stop failure.
+ * Normal IT/DMA completion does not require Process or reserve a timer IRQ. */
 void HAL_I2C_Process(I2C_HandleTypeDef *h);
 void HAL_I2C_IRQHandler(I2C_HandleTypeDef *h);
 void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *h);

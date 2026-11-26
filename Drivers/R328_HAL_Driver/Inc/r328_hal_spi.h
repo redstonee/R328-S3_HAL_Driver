@@ -59,7 +59,11 @@ HAL_StatusTypeDef HAL_SPI_Transmit(SPI_HandleTypeDef *handle, const uint8_t *dat
 HAL_StatusTypeDef HAL_SPI_Receive(SPI_HandleTypeDef *handle, uint8_t *data, uint32_t size);
 HAL_StatusTypeDef HAL_SPI_TransmitReceive(SPI_HandleTypeDef *handle, const uint8_t *tx, uint8_t *rx,
                                           uint32_t size);
-/* Foreground APIs. Call Process regularly; callbacks run in Process/Abort. */
+/* Nonblocking transfers complete in SPI/DMA IRQs, without Process. Callbacks
+ * run after unlocking, normally in IRQ context; keep them short/nonblocking.
+ * Async startup is allowed in foreground or this handle's completion callback.
+ * Abort/optional Process may invoke callbacks in their caller's context.
+ * Completion includes bus transfer and any DMA channels, not just TX FIFO empty. */
 HAL_StatusTypeDef HAL_SPI_Transmit_IT(SPI_HandleTypeDef *handle, const uint8_t *data,
                                       uint32_t size);
 HAL_StatusTypeDef HAL_SPI_Receive_IT(SPI_HandleTypeDef *handle, uint8_t *data, uint32_t size);
@@ -70,9 +74,12 @@ HAL_StatusTypeDef HAL_SPI_Transmit_DMA(SPI_HandleTypeDef *handle, const uint8_t 
 HAL_StatusTypeDef HAL_SPI_Receive_DMA(SPI_HandleTypeDef *handle, uint8_t *data, uint32_t size);
 HAL_StatusTypeDef HAL_SPI_TransmitReceive_DMA(SPI_HandleTypeDef *handle, const uint8_t *tx,
                                               uint8_t *rx, uint32_t size);
-/* Init sets 100 ms; set while READY. HAL_MAX_DELAY disables the deadline. */
+/* Optional Process-based deadline. Init sets 100 ms; set while READY.
+ * Without Process no software timeout is enforced. HAL_MAX_DELAY disables it. */
 HAL_StatusTypeDef HAL_SPI_SetAsyncTimeout(SPI_HandleTypeDef *handle, uint32_t timeout);
 HAL_StatusTypeDef HAL_SPI_Abort(SPI_HandleTypeDef *handle);
+/* Optional foreground timeout check / retry after DMA stop failure.
+ * Normal IT/DMA completion does not require Process or reserve a timer IRQ. */
 void HAL_SPI_Process(SPI_HandleTypeDef *handle);
 void HAL_SPI_IRQHandler(SPI_HandleTypeDef *handle);
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *handle);

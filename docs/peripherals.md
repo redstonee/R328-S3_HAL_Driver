@@ -119,12 +119,14 @@ HAL_DMA_Init(&rx);
 hspi1.hdmatx = &tx;
 hspi1.hdmarx = &rx;
 HAL_SPI_TransmitReceive_DMA(&hspi1, send, receive, sizeof(send));
-/* Call HAL_SPI_Process(&hspi1) regularly in the foreground until callback. */
+/* SPI/DMA IRQs invoke the completion callback; no Process call is needed. */
 ```
 
-前台定期调用 `HAL_SPI_Process()`，负责最终完成与超时；IRQ / DMA 负责实际数据搬运。`HAL_SPI_TxCpltCallback` / `RxCpltCallback` / `TxRxCpltCallback` / `ErrorCallback` 均在 Process 或 Abort 的前台上下文执行，回调前已解锁。SPI TC、交换停止以及所有所需 DMA 通道完成后才释放缓冲区；DMA 完成后还检查 FIFO 无残留。所有传输 API 仅从 CPU0 前台调用，不在其他 IRQ 中交叉操作。
+正常 IT / DMA 收发由 SPI / DMA 中断直接完成，不需要 `HAL_SPI_Process()`。`HAL_SPI_TxCpltCallback` / `RxCpltCallback` / `TxRxCpltCallback` / `ErrorCallback` 通常在中断上下文执行，回调前已解锁，可在本句柄完成回调中再次启动异步传输。回调保持简短、非阻塞；打印和数据处理放在主循环。显式 Abort 或可选 Process 的回调在调用者上下文执行。
 
-默认异步超时为 100 ms，READY 时可调用 `HAL_SPI_SetAsyncTimeout()` 修改；`HAL_MAX_DELAY` 禁用期限，零值无效。长事务应按速率增加期限。`HAL_SPI_Abort()` 通过复位控制器并停止 DMA 中止传输，以 `HAL_SPI_ERROR_ABORT`（8）报告并使句柄 RESET，需重新 Init。FIFO 错误（1）、超时（2）、DMA 错误（4）同样复位；GPIO CS 由应用释放。
+SPI TC、交换停止以及所有所需 DMA 通道完成后才释放缓冲区，DMA 完成后还检查 FIFO 无残留；两个中断先后顺序均可。此时可以释放设备片选或启动下一笔事务。TC 后对 XCH 自清零的检查以 `HAL_REGISTER_POLL_LIMIT` 次寄存器查询为上限，硬件异常时报错复位。阻塞接口和 Process 从 CPU0 前台调用，不在无关 IRQ 中交叉操作同一句柄。
+
+`HAL_SPI_Process()` 保留为可选的软件超时检查和 DMA 停止失败后的清理重试。不调用它时不执行软件超时，正常收发仍由中断完成，不占用额外定时器。需要软件期限时在前台定期调用 Process；默认 100 ms，READY 时可调用 `HAL_SPI_SetAsyncTimeout()` 修改，`HAL_MAX_DELAY` 禁用期限，零值无效。长事务应按速率增加期限。`HAL_SPI_Abort()` 通过复位控制器并停止 DMA 中止传输，以 `HAL_SPI_ERROR_ABORT`（8）报告并使句柄 RESET，需重新 Init。FIFO 错误（1）、超时（2）、DMA 错误（4）同样复位；GPIO CS 由应用释放。
 
 已启动的 DMA 若中止超时，SPI 保持 BUSY 与缓冲区所有权，后续 Process 重试清理。通常启动失败不触发回调；如果部分通道已启动且无法停止，启动返回 `HAL_TIMEOUT`，保留 BUSY，最终清理后触发错误回调。句柄 BUSY 时不能释放或修改缓冲区、DMA 句柄和配置。DMA 缓冲区必须完整位于 SRAM `0x20000..0x3FFFF` 或 DDR `0x40000000..0x47FFFFFF`，MMU / D-cache 保持关闭；调用栈上的缓冲区也须等最终回调后才离开作用域。
 
@@ -151,7 +153,7 @@ TWI 复用功能自身控制开漏，`GPIO_MODE_AF_PP` 在此仅表示选择复�
 
 ### 中断与 DMA
 
-`Master_Transmit/Receive`、`Mem_Write/Read` 均有 `_IT` / `_DMA` 版本，无 timeout 参数，启动成功立即返回 `HAL_OK`，完成后句柄回到 READY。启动失败直接返回错误，不触发回调；正在传输时其他调用返回 `HAL_BUSY`。所有传输 API 从前台调用，不要在其他 IRQ 中交叉使用同一句柄。
+`Master_Transmit/Receive`、`Mem_Write/Read` 均有 `_IT` / `_DMA` 版本，无 timeout 参数，启动成功立即返回 `HAL_OK`，完成后句柄回到 READY。启动失败直接返回错误，不触发回调；正在传输时其他调用返回 `HAL_BUSY`。阻塞 API 从前台调用；异步启动可从前台或本句柄完成回调调用，不在无关 IRQ 中交叉使用同一句柄。
 
 `_IT` 自动注册 TWI GIC 中断，逐字节推进 START、地址、寄存器、repeated START 和末字节 NACK。`_DMA` 自动注册 TWI 中断，并使用已初始化且连接到 `hdmatx/hdmarx` 的 DMA 句柄；TWI0/1 的 DMA 请求号为 45/46。寄存器前缀最多 2 字节由 CPU 预填，载荷由系统 DMA 搬运。DMA 单次载荷范围 1–65535 字节，不支持零长度探测；设备探测继续使用 `HAL_I2C_IsDeviceReady()`。
 
@@ -168,12 +170,14 @@ hi2c1.hdmarx = &rx;
 static uint8_t sample[6];
 HAL_I2C_Mem_Read_DMA(&hi2c1, 0x76U << 1, 0xF7U, 1U, sample, sizeof(sample));
 /* Foreground loop: */
-HAL_I2C_Process(&hi2c1);
+/* No Process call required for normal completion. */
 ```
 
-必须在前台循环定期调用 `HAL_I2C_Process()`，处理 STOP 完成和期限；时基没有周期中断，不能只启动后永久 WFI。默认异步超时为 100 ms，READY 时可用 `HAL_I2C_SetAsyncTimeout()` 修改，`HAL_MAX_DELAY` 取消期限。Process 不代替 IRQ，不搬运字节；TWI 总线完成与 DMA 队列完成都到达后才报告成功，避免 TX 数据刚进 FIFO 就释放应用缓冲区。
+正常 IT / DMA 收发不需要 `HAL_I2C_Process()`。传统 TWI 引擎回到空闲状态 F8 时不会置中断标志，因此在最后一个字节中断内发出 STOP，并以 `HAL_REGISTER_POLL_LIMIT` 次寄存器查询为上限检查 STOP 清零与 STAT=F8；达到上限时报超时并复位，不无限等待。NACK 同样等待 STOP 后报错，仲裁丢失不发 STOP、不等待其他主机释放总线。
 
-回调为 `HAL_I2C_MasterTxCpltCallback` / `MasterRxCpltCallback` / `MemTxCpltCallback` / `MemRxCpltCallback` 和 `HAL_I2C_ErrorCallback`。I²C 回调均在 Process 或显式 Abort 的调用上下文执行，回调前已解锁。`HAL_I2C_Abort()` 终止异步传输，以 `HAL_I2C_ERROR_ABORT` 报告并使句柄 RESET，重新 Init 后重试；DMA 模式下的总线错误（含 NACK）也复位控制器。
+DMA 模式在 packet engine 总线完成与 DMA 队列完成都到达后才回调，支持任意中断顺序；总线完成 IRQ 内有界检查 DRV_START 清零。接收还检查 FIFO 无残留，避免报告数据不完整的成功。`HAL_I2C_Process()` 仅用于可选的软件超时检查与 DMA 停止失败后的重试，不占用定时器。不调用它时不执行软件超时；需要有限期限时前台定期调用 Process，默认 100 ms，READY 时可用 `HAL_I2C_SetAsyncTimeout()` 修改，`HAL_MAX_DELAY` 取消期限。
+
+回调为 `HAL_I2C_MasterTxCpltCallback` / `MasterRxCpltCallback` / `MemTxCpltCallback` / `MemRxCpltCallback` 和 `HAL_I2C_ErrorCallback`。I²C 回调通常在 TWI / DMA 中断中执行，回调前已解锁，可在本句柄完成回调中启动下一笔异步事务；回调仅保存标志或处理短任务，打印留给主循环。可选 Process 或显式 Abort 的回调在调用者上下文执行。`HAL_I2C_Abort()` 终止异步传输，以 `HAL_I2C_ERROR_ABORT` 报告并使句柄 RESET，重新 Init 后重试；DMA 模式下的总线错误（含 NACK）也复位控制器。
 
 DMA 底层支持 10 通道、8 位宽度、单次非循环传输；共享 DMA IRQ 自动分发，不复位其他通道。已占用通道拒绝第二个句柄。所有句柄和缓冲区从启动到最终回调必须持续有效；传输期间不要修改缓冲区、DMA 配置或复用对应通道。DMA 只接受 SRAM `0x20000..0x3FFFF` 或 128 MiB DDR 窗口中的完整数据缓冲区，使用物理地址，要求维持当前启动代码关闭 MMU / D-cache 的条件；自行开启缓存时须先增加缓存维护。
 

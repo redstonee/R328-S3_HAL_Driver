@@ -148,11 +148,14 @@ static HAL_StatusTypeDef transfer(uint8_t reg, uint8_t *data, uint32_t size, int
     {
         return result;
     }
-    /* Real applications can run other foreground work here. Process does not
-     * move data: IT bytes and DMA completion are serviced by hardware IRQs. */
+    /* IRQs move data and report completion. Real applications can run other
+     * foreground work here; Process is only needed to retry failed DMA cleanup. */
     while (completed == 0U && failed == 0U)
     {
-        HAL_I2C_Process(&hi2c1);
+        if (hi2c1.State == HAL_I2C_STATE_BUSY && hi2c1.ErrorCode != HAL_I2C_ERROR_NONE)
+        {
+            HAL_I2C_Process(&hi2c1);
+        }
     }
     return failed != 0U
                ? ((hi2c1.ErrorCode & HAL_I2C_ERROR_TIMEOUT) != 0U ? HAL_TIMEOUT : HAL_ERROR)
@@ -283,7 +286,10 @@ int main(void)
                                "p=polling, i=interrupt, d=DMA; each command measures once.\r\n");
     for (;;)
     {
-        HAL_I2C_Process(&hi2c1);
+        if (hi2c1.State == HAL_I2C_STATE_BUSY && hi2c1.ErrorCode != HAL_I2C_ERROR_NONE)
+        {
+            HAL_I2C_Process(&hi2c1);
+        }
         uint8_t byte;
         if (HAL_UART_GetRxFifoLevel(&huart0) == 0U ||
             HAL_UART_Receive(&huart0, &byte, 1U) != HAL_OK)

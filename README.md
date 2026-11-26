@@ -139,7 +139,7 @@ docs/                      加载、时基、外设和开发说明
 
 外设句柄、引脚和初始化顺序由应用管理。可直接在 `main.c` 中配置，也可在 `Core/Src/r328_hal_msp.c` 中覆盖 HAL 的弱 MSP 钩子。例程的配置都在各自目录内，不依赖 BSP 或公共例程库；迁移时同步修改外设实例、复用、片选和控制脚。
 
-HAL 仅支持 CPU0，句柄锁通过 CPU0 IRQ 临界区保护，不提供跨核同步。句柄应清零初始化并在使用期间保持有效。轮询收发 API 不再传 `timeout`：UART / SPI / I²C / I²S / LEDC 分别通过 `HAL_xxx_SetPollingTimeout(ms)` 设置模块全局期限，同类全部实例及收发方向共用，默认 100 ms。每次调用固定本次期限，Init / DeInit 不重置设置；0 表示不等待未就绪条件，`HAL_MAX_DELAY` 表示不限时。异步期限继续由每个句柄的 `HAL_xxx_SetAsyncTimeout()` 单独设置。阻塞操作建议放在前台。`HAL_GetTick()` 约每 49.7 天回绕，超时比较使用无符号差值。
+HAL 仅支持 CPU0，句柄锁通过 CPU0 IRQ 临界区保护，不提供跨核同步。句柄应清零初始化并在使用期间保持有效。轮询收发 API 不再传 `timeout`：UART / SPI / I²C / I²S / LEDC 分别通过 `HAL_xxx_SetPollingTimeout(ms)` 设置模块全局期限，同类全部实例及收发方向共用，默认 100 ms。每次调用固定本次期限，Init / DeInit 不重置设置；0 表示不等待未就绪条件，`HAL_MAX_DELAY` 表示不限时。UART / SPI / I²C 的 IT / DMA 正常收发在中断中完成并回调，无需前台 Process；回调保持简短、非阻塞。可选的软件期限由每个句柄的 `HAL_xxx_SetAsyncTimeout()` 设置，并在前台调用 Process 时检查；Process 也用于 DMA 停止失败后的重试。阻塞操作建议放在前台。`HAL_GetTick()` 约每 49.7 天回绕，超时比较使用无符号差值。
 
 ## 文档与验证
 

@@ -26,6 +26,7 @@ void HAL_SPI_SetPollingTimeout(uint32_t timeout)
 #define SPI_SAMPLE_NORMAL (1U << 13)
 #define SPI_SAMPLE_DELAY (1U << 11)
 static void release_irq(SPI_HandleTypeDef *handle);
+static void async_service(SPI_HandleTypeDef *h, int check_timeout);
 
 static int valid_instance(const SPI_TypeDef *instance)
 {
@@ -356,6 +357,7 @@ static void dma_complete(DMA_HandleTypeDef *dma)
         {
             h->DmaDone |= dma == h->hdmatx ? SPI_DMA_TX : SPI_DMA_RX;
         }
+        async_service(h, 0);
     }
 }
 static HAL_StatusTypeDef start_dma(SPI_HandleTypeDef *h)
@@ -570,7 +572,7 @@ void HAL_SPI_IRQHandler(SPI_HandleTypeDef *h)
         h->ErrorCode |= HAL_SPI_ERROR_FIFO;
         BUS_WRITE(spi->IER, 0U);
         BUS_WRITE(spi->ISR, pending);
-        return;
+        goto complete;
     }
     if ((pending & SPI_TC) == 0U)
     {
@@ -578,16 +580,22 @@ void HAL_SPI_IRQHandler(SPI_HandleTypeDef *h)
     }
     BUS_WRITE(spi->IER, 0U);
     BUS_WRITE(spi->ISR, SPI_TC);
+    /* TC is the final bus event. Settle XCH here; there is no later IRQ to
+     * retry an incomplete register transition. Never spin without a bound. */
+    if (bus_wait_clear(&spi->TCR, SPI_XCH) != HAL_OK)
+    {
+        h->ErrorCode |= HAL_SPI_ERROR_TIMEOUT;
+        goto complete;
+    }
     if (h->AsyncMode == SPI_ASYNC_DMA)
     {
         h->BusDone = 1U;
-        return;
+        goto complete;
     }
-    if ((BUS_READ(spi->TCR) & SPI_XCH) != 0U ||
-        (h->RxBuffer != NULL && (BUS_READ(spi->FSR) & 0xFFU) != h->BatchSize))
+    if (h->RxBuffer != NULL && (BUS_READ(spi->FSR) & 0xFFU) != h->BatchSize)
     {
         h->ErrorCode |= HAL_SPI_ERROR_FIFO;
-        return;
+        goto complete;
     }
     if (h->RxBuffer != NULL)
     {
@@ -606,8 +614,11 @@ void HAL_SPI_IRQHandler(SPI_HandleTypeDef *h)
     {
         h->ErrorCode |= HAL_SPI_ERROR_TIMEOUT;
     }
+complete:
+    /* Success and failure share cleanup, state update and notification. */
+    async_service(h, 0);
 }
-void HAL_SPI_Process(SPI_HandleTypeDef *h)
+static void async_service(SPI_HandleTypeDef *h, int check_timeout)
 {
     if (h == NULL || !valid_instance(h->Instance))
     {
@@ -619,7 +630,7 @@ void HAL_SPI_Process(SPI_HandleTypeDef *h)
         R328_IRQ_Restore(state);
         return;
     }
-    if (bus_expired(h->XferStart, h->XferTimeout))
+    if (check_timeout && bus_expired(h->XferStart, h->XferTimeout))
     {
         h->ErrorCode |= HAL_SPI_ERROR_TIMEOUT;
     }
@@ -647,6 +658,10 @@ void HAL_SPI_Process(SPI_HandleTypeDef *h)
     {
         notify(h);
     }
+}
+void HAL_SPI_Process(SPI_HandleTypeDef *h)
+{
+    async_service(h, 1);
 }
 HAL_StatusTypeDef HAL_SPI_SetAsyncTimeout(SPI_HandleTypeDef *h, uint32_t timeout)
 {

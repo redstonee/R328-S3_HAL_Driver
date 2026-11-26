@@ -29,6 +29,6 @@ cmake --build build/fel-debug --target fel-run
 
 DMA 使用通道 0（TX）、1（RX）与 TWI1 请求 46，`main.c` 中初始化并连接 `hi2c1.hdmatx/hdmarx`。数据缓冲区为静态 SRAM/DDR 对象；寄存器前缀由 CPU 写入 FIFO，载荷由 DMA 传输，1/6/24 字节都走真实 DMA。修改通道时须避开其他 DMA 用户。
 
-`i` / `d` 的 `callback complete` 应为 1。示例在等待结果时调用 `HAL_I2C_Process()`，字节传输由 IRQ 或 DMA 推进；Process 处理最终完成和超时，不逐字节轮询数据。`sample read ms` 是毫秒分辨率的单次读取耗时，不能用于比较短事务的性能。
+`i` / `d` 的 `callback complete` 应为 1。IT / DMA 的数据搬运、事务完成与回调均由硬件中断推进，正常等待不调用 `HAL_I2C_Process()`；回调只设置标志。只有 DMA 停止失败时才用 Process 重试清理，缓冲区在此期间仍保持有效；需要整笔事务的软件超时时，可由应用另行定期调用 Process。`sample read ms` 是毫秒分辨率的单次读取耗时，不能用于比较短事务的性能。
 
 失败打印 HAL 状态及 `I2C ErrorCode`，需要时重新初始化并等待下一条命令。NACK 为 4，超时为 8，DMA 配置/中止错误为 16。驱动约定、缓冲区生命周期及缓存限制见 [I²C 接口文档](../../../docs/peripherals.md#i²c--twi)。

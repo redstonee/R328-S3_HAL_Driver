@@ -42,27 +42,40 @@ static uint32_t spi_tx_count, spi_rx_count, spi_rx_pos, spi_log_count, spi_burst
 static uint32_t twi_active, twi_address, twi_read, twi_starts, twi_stops, twi_rx_count;
 static uint8_t twi_log[64], twi_ack[64];
 static uint32_t twi_log_count;
-static int async_model;
+static int async_model, in_i2c_irq;
+static uint32_t stop_delay, stop_reads, rearm_mode;
+static void deliver_i2c_irq(void);
 static uint32_t completed, errors;
 void HAL_I2C_MasterTxCpltCallback(I2C_HandleTypeDef *h)
 {
-    assert(h->Lock == HAL_UNLOCKED);
+    assert(h->Lock == HAL_UNLOCKED && in_i2c_irq);
+    assert(h->State == HAL_I2C_STATE_READY && (h->Instance->CNTR & 0x10U) == 0U);
     ++completed;
 }
 void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef *h)
 {
-    assert(h->Lock == HAL_UNLOCKED);
+    assert(h->Lock == HAL_UNLOCKED && in_i2c_irq);
+    assert(h->State == HAL_I2C_STATE_READY && (h->Instance->CNTR & 0x10U) == 0U);
     ++completed;
 }
 void HAL_I2C_MemTxCpltCallback(I2C_HandleTypeDef *h)
 {
-    assert(h->Lock == HAL_UNLOCKED);
+    assert(h->Lock == HAL_UNLOCKED && in_i2c_irq);
+    assert(h->State == HAL_I2C_STATE_READY && (h->Instance->CNTR & 0x10U) == 0U);
     ++completed;
 }
 void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *h)
 {
-    assert(h->Lock == HAL_UNLOCKED);
+    assert(h->Lock == HAL_UNLOCKED && in_i2c_irq);
+    assert(h->State == HAL_I2C_STATE_READY && (h->Instance->CNTR & 0x10U) == 0U);
     ++completed;
+    if (rearm_mode != 0U)
+    {
+        uint32_t mode = rearm_mode;
+        rearm_mode = 0U;
+        assert((mode == 1U ? HAL_I2C_Mem_Read_IT(h, 0xECU, 0xF7U, 1U, h->RxBuffer, 1U)
+                           : HAL_I2C_Mem_Read_DMA(h, 0xECU, 0xF7U, 1U, h->RxBuffer, 1U)) == HAL_OK);
+    }
 }
 void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *h)
 {
@@ -77,6 +90,15 @@ static void map_region(uintptr_t address, size_t size)
 }
 uint32_t R328_HAL_TestRead32(volatile uint32_t *reg)
 {
+    if (reg == &I2C1->CNTR && (*reg & 0x10U) != 0U && !stop_stall)
+    {
+        if (++stop_reads >= stop_delay)
+        {
+            *reg = 0x40U;
+            I2C1->STAT = 0xF8U;
+            twi_active = 0U;
+        }
+    }
     if (reg == &I2S0->FSTA)
     {
         if (!audio_stall && (I2S0->CTL & 5U) == 5U && audio_queued != 0U)
@@ -190,8 +212,9 @@ void R328_HAL_TestWrite32(volatile uint32_t *reg, uint32_t value)
         if ((value & 0x10U) != 0U)
         {
             ++twi_stops;
-            *reg = stop_stall ? value & ~8U : 0x40U;
-            if (!stop_stall)
+            stop_reads = 0U;
+            *reg = stop_stall || stop_delay != 0U ? value & ~8U : 0x40U;
+            if (!stop_stall && stop_delay == 0U)
             {
                 I2C1->STAT = 0xF8U;
                 twi_active = 0U;
@@ -287,6 +310,7 @@ static void clear_twi_model(void)
     twi_arlo = 0;
     twi_stall = 0;
     stop_stall = 0;
+    stop_reads = stop_delay = 0U;
 }
 static void test_spi(void)
 {
@@ -571,12 +595,21 @@ static void test_i2s(void)
     assert(HAL_I2S_DeInit(&hi2s0) == HAL_OK);
 }
 
-static void pump_i2c(void)
+static void deliver_i2c_irq(void)
+{
+    in_i2c_irq = 1;
+    HAL_I2C_IRQHandler(&hi2c1);
+    in_i2c_irq = 0;
+}
+static void pump_i2c(int check_timeout)
 {
     for (uint32_t i = 0U; hi2c1.State == HAL_I2C_STATE_BUSY && i < 100U; ++i)
     {
-        HAL_I2C_IRQHandler(&hi2c1);
-        HAL_I2C_Process(&hi2c1);
+        deliver_i2c_irq();
+        if (check_timeout)
+        {
+            HAL_I2C_Process(&hi2c1);
+        }
     }
     assert(hi2c1.State != HAL_I2C_STATE_BUSY);
 }
@@ -610,13 +643,15 @@ static void model_dma_run(DMA_HandleTypeDef *h)
     DMA->CHANNEL[channel].LEFT = 0U;
     DMA->CHANNEL[channel].EN = 0U;
     DMA->IRQ_PEND[channel / 8U] |= 4UL << ((channel % 8U) * 4U);
+    in_i2c_irq = 1;
     HAL_DMA_IRQHandler(h);
+    in_i2c_irq = 0;
 }
 static void packet_done(uint32_t error)
 {
     I2C1->DRV_CTRL = error == 0U ? 0U : (1U << 24) | (error << 16);
     I2C1->DRV_INT_CTRL |= error == 0U ? 1U : 2U;
-    HAL_I2C_IRQHandler(&hi2c1);
+    deliver_i2c_irq();
 }
 static void test_i2c_async(void)
 {
@@ -629,7 +664,7 @@ static void test_i2c_async(void)
     assert(completed == 0U && hi2c1.State == HAL_I2C_STATE_BUSY && twi_log_count == 0U);
     assert(HAL_I2C_Master_Receive_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_BUSY);
     assert(HAL_I2C_DeInit(&hi2c1) == HAL_BUSY && HAL_I2C_Init(&hi2c1) == HAL_BUSY);
-    pump_i2c();
+    pump_i2c(0);
     assert(completed == 1U && errors == 0U && twi_starts == 2U && twi_stops == 1U);
     const uint8_t expected[] = {0xECU, 0x88U, 0xEDU};
     assert(twi_log_count == sizeof(expected) && memcmp(twi_log, expected, sizeof(expected)) == 0);
@@ -640,29 +675,29 @@ static void test_i2c_async(void)
     }
     clear_twi_model();
     assert(HAL_I2C_Mem_Write_IT(&hi2c1, 0xECU, 0x1234U, 2U, bytes, 2U) == HAL_OK);
-    pump_i2c();
+    pump_i2c(0);
     const uint8_t write[] = {0xECU, 0x12U, 0x34U, 0x60U, 0x61U};
     assert(twi_log_count == sizeof(write) && memcmp(twi_log, write, sizeof(write)) == 0);
     clear_twi_model();
     assert(HAL_I2C_Master_Receive_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_OK);
-    pump_i2c();
+    pump_i2c(0);
     assert(twi_ack[0] == 0U && twi_log[0] == 0xEDU);
     clear_twi_model();
     twi_nack = 1;
     assert(HAL_I2C_Master_Transmit_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_OK);
-    pump_i2c();
+    pump_i2c(0);
     assert(errors == 1U && hi2c1.ErrorCode == HAL_I2C_ERROR_AF && twi_stops == 1U);
     clear_twi_model();
     twi_arlo = 1;
     assert(HAL_I2C_Master_Transmit_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_OK);
-    pump_i2c();
+    pump_i2c(0);
     assert(errors == 2U && hi2c1.ErrorCode == HAL_I2C_ERROR_ARLO && twi_stops == 0U);
     clear_twi_model();
     twi_stall = 1;
     tick = UINT32_MAX - 3U;
     assert(HAL_I2C_SetAsyncTimeout(&hi2c1, 5U) == HAL_OK);
     assert(HAL_I2C_Master_Receive_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_OK);
-    pump_i2c();
+    pump_i2c(1);
     assert(errors == 3U && hi2c1.ErrorCode == HAL_I2C_ERROR_TIMEOUT);
     assert(hi2c1.State == HAL_I2C_STATE_RESET);
     clear_twi_model();
@@ -732,9 +767,8 @@ static void test_i2c_async(void)
     uint32_t residual_errors = errors, residual_completed = completed;
     assert(HAL_I2C_Mem_Read_DMA(&hi2c1, 0xECU, 0xF7U, 1U, buffer, 6U) == HAL_OK);
     model_dma_run(&rx);
+    I2C1->DRV_FIFO_CON = 3U << 16; /* Residual sensor bytes before bus completion. */
     packet_done(0U);
-    I2C1->DRV_FIFO_CON = 3U << 16; /* Queue ended but three sensor bytes remain. */
-    HAL_I2C_Process(&hi2c1);
     assert(errors == residual_errors + 1U && completed == residual_completed);
     assert(hi2c1.ErrorCode == HAL_I2C_ERROR_DMA && hi2c1.State == HAL_I2C_STATE_RESET);
     I2C1->DRV_FIFO_CON = 0U;
@@ -748,14 +782,13 @@ static void test_i2c_async(void)
     assert(HAL_I2C_Master_Receive_DMA(&hi2c1, 0xECU, buffer, 6U) == HAL_OK);
     assert((I2C1->DRV_CTRL & (1UL << 28)) != 0U && I2C1->DRV_FMT == 6U);
     packet_done(0x48U);
-    HAL_I2C_Process(&hi2c1);
     assert(hi2c1.ErrorCode == HAL_I2C_ERROR_AF && rx.State == HAL_DMA_STATE_READY);
     assert(hi2c1.State == HAL_I2C_STATE_RESET);
     assert(Test_I2C1_Init(100000U) == HAL_OK);
     tick = UINT32_MAX - 3U;
     assert(HAL_I2C_SetAsyncTimeout(&hi2c1, 5U) == HAL_OK);
     assert(HAL_I2C_Mem_Read_DMA(&hi2c1, 0xECU, 0xF7U, 1U, buffer, 6U) == HAL_OK);
-    pump_i2c(); /* Neither controller nor DMA completes. */
+    pump_i2c(1); /* Neither controller nor DMA completes. */
     assert(hi2c1.ErrorCode == HAL_I2C_ERROR_TIMEOUT && rx.State == HAL_DMA_STATE_READY);
     assert(DMA->CHANNEL[8].EN == 0U);
     assert(Test_I2C1_Init(100000U) == HAL_OK);
@@ -776,9 +809,53 @@ static void test_i2c_async(void)
     assert(HAL_I2C_Mem_Read_DMA(&hi2c1, 0xECU, 0xF7U, 1U, buffer, 6U) == HAL_OK);
     DMA->CHANNEL[8].LEFT = 3U; /* Queue completion with partial data is an error. */
     DMA->IRQ_PEND[1] |= 4U;
+    in_i2c_irq = 1;
     HAL_DMA_IRQHandler(&rx);
-    HAL_I2C_Process(&hi2c1);
+    in_i2c_irq = 0;
     assert((hi2c1.ErrorCode & HAL_I2C_ERROR_DMA) != 0U && hi2c1.State == HAL_I2C_STATE_RESET);
+    /* Idle/F8 does not raise another IRQ: STOP must settle before callback.
+     * Completion callbacks can immediately start a new transaction. */
+    assert(Test_I2C1_Init(100000U) == HAL_OK);
+    clear_twi_model();
+    stop_delay = 8U;
+    rearm_mode = 1U;
+    uint32_t before_complete = completed;
+    assert(HAL_I2C_SetAsyncTimeout(&hi2c1, 1U) == HAL_OK);
+    assert(HAL_I2C_Mem_Read_IT(&hi2c1, 0xECU, 0xF7U, 1U, bytes, 1U) == HAL_OK);
+    tick += 1000U; /* No Process: optional deadline does not affect IRQ completion. */
+    pump_i2c(0);
+    assert(completed == before_complete + 2U && rearm_mode == 0U);
+    assert(twi_stops == 2U && stop_reads == stop_delay);
+
+    clear_twi_model();
+    stop_stall = 1;
+    before_errors = errors;
+    assert(HAL_I2C_Master_Receive_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_OK);
+    pump_i2c(0); /* Stuck STOP is bounded even with no Process/timebase progress. */
+    assert(errors == before_errors + 1U && hi2c1.ErrorCode == HAL_I2C_ERROR_TIMEOUT);
+    assert(hi2c1.State == HAL_I2C_STATE_RESET);
+
+    assert(Test_I2C1_Init(100000U) == HAL_OK);
+    clear_twi_model();
+    twi_nack = 1;
+    stop_delay = 8U;
+    before_errors = errors;
+    assert(HAL_I2C_Master_Transmit_IT(&hi2c1, 0xECU, bytes, 1U) == HAL_OK);
+    pump_i2c(0);
+    assert(errors == before_errors + 1U && hi2c1.ErrorCode == HAL_I2C_ERROR_AF);
+    assert(hi2c1.State == HAL_I2C_STATE_READY && stop_reads == stop_delay);
+
+    clear_twi_model();
+    before_complete = completed;
+    rearm_mode = 2U;
+    assert(HAL_I2C_Mem_Read_DMA(&hi2c1, 0xECU, 0xF7U, 1U, buffer, 6U) == HAL_OK);
+    model_dma_run(&rx);
+    packet_done(0U); /* Callback rearms DMA; old IRQ must not overwrite new state. */
+    assert(completed == before_complete + 1U && hi2c1.State == HAL_I2C_STATE_BUSY);
+    model_dma_run(&rx);
+    packet_done(0U);
+    assert(completed == before_complete + 2U && hi2c1.State == HAL_I2C_STATE_READY);
+    assert(rearm_mode == 0U);
     assert(HAL_DMA_DeInit(&rx) == HAL_OK && HAL_DMA_DeInit(&tx) == HAL_OK);
     hi2c1.hdmatx = NULL;
     hi2c1.hdmarx = NULL;
